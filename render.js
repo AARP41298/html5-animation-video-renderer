@@ -78,10 +78,12 @@ function createRendererFactory(
           const buffer =
             typeof result === 'string' && result.startsWith(DATA_URL_PREFIX)
               ? Buffer.from(result.substr(DATA_URL_PREFIX.length), 'base64')
-              : await page.screenshot({
-                  clip: { x: 0, y: 0, width: info.width, height: info.height },
-                  omitBackground: alpha,
-                })
+              : Buffer.from(
+                  await page.screenshot({
+                    clip: { x: 0, y: 0, width: info.width, height: info.height },
+                    omitBackground: alpha,
+                  }),
+                )
           marks.push(Date.now())
           console.log(
             name,
