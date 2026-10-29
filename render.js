@@ -1,5 +1,5 @@
 const puppeteer = require('puppeteer')
-const { spawn, execFileSync } = require('child_process')
+const { spawn } = require('child_process')
 const os = require('os')
 const { once } = require('events')
 const tkt = require('tkt')
@@ -14,34 +14,67 @@ const PIPE_CHUNK_SIZE = 64 * 1024
 // Frames per work unit handed to a worker (seconds of video)
 const CHUNK_SECONDS = 4
 
-function isChromeRunning() {
+// Half the threads: each headless Chrome uses several processes, and past
+// that point more workers only split the same CPU (and ffmpeg needs some too)
+function defaultParallelism() {
+  return Math.max(1, Math.floor(os.cpus().length / 2))
+}
+
+const DEFAULT_TITLE = 'html5-render'
+
+// YYYYMMDDHHmmss
+function timestamp(date) {
+  const pad = (n) => String(n).padStart(2, '0')
+  return (
+    date.getFullYear() +
+    pad(date.getMonth() + 1) +
+    pad(date.getDate()) +
+    pad(date.getHours()) +
+    pad(date.getMinutes()) +
+    pad(date.getSeconds())
+  )
+}
+
+function fileTitle(title) {
+  const clean = String(title || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '')
+    .slice(0, 120)
+  return clean || DEFAULT_TITLE
+}
+
+// True when another process (a player, an editor...) has the file open
+function isFileLocked(file) {
   try {
-    if (process.platform === 'win32') {
-      const out = execFileSync(
-        'tasklist',
-        ['/FI', 'IMAGENAME eq chrome.exe', '/NH'],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-      )
-      return /chrome\.exe/i.test(out)
-    }
-    execFileSync('pgrep', ['-x', 'chrome'], { stdio: 'ignore' })
-    return true
-  } catch (_) {
+    fs.closeSync(fs.openSync(file, 'r+'))
     return false
+  } catch (err) {
+    return ['EBUSY', 'EPERM', 'EACCES'].includes(err.code)
   }
 }
 
-// One Chrome per thread, minus some headroom if the user already has Chrome open
-function defaultParallelism() {
-  const cpus = os.cpus().length
-  if (isChromeRunning()) {
-    const reduced = Math.max(1, Math.floor(cpus * 0.75))
-    console.log(
-      `Chrome is already running: using ${reduced} of ${cpus} threads (pass --parallelism to override)`,
-    )
-    return reduced
+// --video_folder: <folder>/<stamp> <title>.<ext>
+// --video --overwrite: that exact path, unless the file is open elsewhere
+// --video: <stamp> <title> next to that path, keeping its extension
+// neither: <stamp> <title>.<ext> in the current directory
+function resolveVideoPath(args, title, startedAt) {
+  if (args.video === false || args.video === '') return null
+  const ext = args.alpha ? '.mov' : '.mp4'
+  const name = `${timestamp(startedAt)} ${fileTitle(title)}`
+  if (args.video_folder) {
+    require('mkdirp').sync(args.video_folder)
+    return path.join(args.video_folder, name + ext)
   }
-  return cpus
+  if (!args.video) return path.resolve(name + ext)
+  if (args.overwrite) {
+    if (!isFileLocked(args.video)) return args.video
+    const fallback = path.join(path.dirname(args.video), name + path.extname(args.video))
+    console.log(`${args.video} is open in another program, writing to ${fallback} instead`)
+    return fallback
+  }
+  return path.join(path.dirname(args.video), name + (path.extname(args.video) || ext))
 }
 
 function createRendererFactory(
@@ -375,13 +408,22 @@ tkt
       },
       video: {
         description:
-          'The path to video file to render. Without `--alpha` this MUST be .mp4, and with `--alpha` this MUST be .mov',
+          'Video file path. The file is named "YYYYMMDDHHmmss <title>" in that folder unless --overwrite is set. Without `--alpha` use .mp4, with `--alpha` use .mov',
         type: 'string',
-        default: 'video.mp4',
+      },
+      video_folder: {
+        description:
+          'Folder for the video, named "YYYYMMDDHHmmss <title>" with the extension picked from --alpha',
+        type: 'string',
+      },
+      overwrite: {
+        description:
+          'Write exactly to --video, replacing it. Falls back to the generated name if the file is open in another program',
+        type: 'boolean',
       },
       parallelism: {
         description:
-          'How many headless Chrome processes to use to render in parallel (default: one per thread, fewer if Chrome is already open)',
+          'How many headless Chrome processes to use to render in parallel (default: half the CPU threads)',
         type: 'number',
       },
       start: {
@@ -430,7 +472,6 @@ tkt
           'Note: --vulkan only applies to ProRes with --alpha; ignoring for this run',
         )
       }
-      // Check before our own headless Chrome starts
       const requestedParallelism = args.parallelism || defaultParallelism()
 
       // 1) Prepara la fábrica de renderers y un renderer para obtener info
@@ -445,9 +486,11 @@ tkt
 
       let progress = null
       const outputs = []
-      if (args.video) {
+      const videoPath = resolveVideoPath(args, info.title, new Date(startTime))
+      if (videoPath) {
+        console.log('Video output:', videoPath)
         outputs.push(
-          ffmpegOutput(info.fps, args.video, {
+          ffmpegOutput(info.fps, videoPath, {
             alpha: args.alpha,
             vulkan: args.vulkan,
             onProgress: (stats) => progress && progress.encodeProgress(stats),
@@ -616,6 +659,7 @@ tkt
       const mins = Math.floor(diff / 60)
       const secs = (diff % 60).toString().padStart(2, '0')
       console.log(`Render time: ${mins}:${secs}`)
+      if (videoPath) console.log('Saved:', videoPath)
       // A browser that is still starting would keep Node alive; puppeteer
       // kills its child processes on exit
       process.exit(0)
