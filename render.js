@@ -1,12 +1,48 @@
 const puppeteer = require('puppeteer')
-const spawn = require('child_process').spawn
+const { spawn, execFileSync } = require('child_process')
+const os = require('os')
 const { once } = require('events')
 const tkt = require('tkt')
 const fs = require('fs')
 const path = require('path')
+const readline = require('readline')
+const { createProgress } = require('./lib/progress')
 
 // Windows named pipes reject large writes (errno -4094 / UNKNOWN).
 const PIPE_CHUNK_SIZE = 64 * 1024
+
+// Frames per work unit handed to a worker (seconds of video)
+const CHUNK_SECONDS = 4
+
+function isChromeRunning() {
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync(
+        'tasklist',
+        ['/FI', 'IMAGENAME eq chrome.exe', '/NH'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      )
+      return /chrome\.exe/i.test(out)
+    }
+    execFileSync('pgrep', ['-x', 'chrome'], { stdio: 'ignore' })
+    return true
+  } catch (_) {
+    return false
+  }
+}
+
+// One Chrome per thread, minus some headroom if the user already has Chrome open
+function defaultParallelism() {
+  const cpus = os.cpus().length
+  if (isChromeRunning()) {
+    const reduced = Math.max(1, Math.floor(cpus * 0.75))
+    console.log(
+      `Chrome is already running: using ${reduced} of ${cpus} threads (pass --parallelism to override)`,
+    )
+    return reduced
+  }
+  return cpus
+}
 
 function createRendererFactory(
   url,
@@ -60,6 +96,7 @@ function createRendererFactory(
       return { browser, page, info }
     })()
     let rendering = false
+    let lastTiming = []
     return {
       async getInfo() {
         return (await promise).info
@@ -85,21 +122,23 @@ function createRendererFactory(
                   }),
                 )
           marks.push(Date.now())
-          console.log(
-            name,
-            `render(${i}) finished`,
-            `timing=${marks
-              .map((v, i, a) => (i === 0 ? null : v - a[i - 1]))
-              .slice(1)}`,
-          )
+          lastTiming = marks.slice(1).map((v, i) => v - marks[i])
           return buffer
         } finally {
           rendering = false
         }
       },
+      // [wait, seek, capture] ms of the most recent render()
+      getLastTiming() {
+        return lastTiming
+      },
       async end() {
-        const { browser } = await promise
-        browser.close()
+        try {
+          const { browser } = await promise
+          await browser.close()
+        } catch (_) {
+          // Browser never started or is already gone
+        }
       },
     }
   }
@@ -171,7 +210,7 @@ function createParallelRender(max, rendererFactory) {
   }
 }
 
-function ffmpegOutput(fps, outPath, { alpha, vulkan }) {
+function ffmpegOutput(fps, outPath, { alpha, vulkan, onProgress }) {
   const useVulkan = Boolean(alpha && vulkan)
   const encoder = useVulkan
     ? 'prores_ks_vulkan (GPU)'
@@ -181,6 +220,8 @@ function ffmpegOutput(fps, outPath, { alpha, vulkan }) {
   console.log('ffmpeg encoder:', encoder)
 
   const ffmpeg = spawn('ffmpeg', [
+    ...['-hide_banner', '-nostats', '-loglevel', 'warning'],
+    ...['-progress', 'pipe:1'],
     ...(useVulkan
       ? ['-init_hw_device', 'vulkan=vk', '-filter_hw_device', 'vk']
       : []),
@@ -216,8 +257,33 @@ function ffmpegOutput(fps, outPath, { alpha, vulkan }) {
     '-y',
     outPath,
   ])
-  ffmpeg.stderr.pipe(process.stderr)
-  ffmpeg.stdout.pipe(process.stdout)
+  // Route through console so warnings print above the progress bars
+  readline
+    .createInterface({ input: ffmpeg.stderr })
+    .on('line', (line) => console.error('ffmpeg:', line))
+
+  // -progress emits key=value blocks terminated by progress=continue|end
+  let stats = {}
+  readline.createInterface({ input: ffmpeg.stdout }).on('line', (line) => {
+    const eq = line.indexOf('=')
+    if (eq < 0) return
+    const key = line.slice(0, eq).trim()
+    const value = line.slice(eq + 1).trim()
+    stats[key] = value
+    if (key === 'progress') {
+      if (onProgress) {
+        onProgress({
+          frame: parseInt(stats.frame, 10) || 0,
+          fps: parseFloat(stats.fps) || 0,
+          speed: stats.speed !== 'N/A' ? stats.speed : null,
+          bitrate: stats.bitrate !== 'N/A' ? stats.bitrate : null,
+          totalSize: parseInt(stats.total_size, 10) || 0,
+          outTime: stats.out_time,
+        })
+      }
+      stats = {}
+    }
+  })
 
   let stdinError = null
   ffmpeg.stdin.on('error', (err) => {
@@ -303,9 +369,8 @@ tkt
       },
       parallelism: {
         description:
-          'How many headless Chrome processes to use to render in parallel',
+          'How many headless Chrome processes to use to render in parallel (default: one per thread, fewer if Chrome is already open)',
         type: 'number',
-        default: require('os').cpus().length,
       },
       start: {
         description: 'Time in seconds to start rendering',
@@ -353,6 +418,9 @@ tkt
           'Note: --vulkan only applies to ProRes with --alpha; ignoring for this run',
         )
       }
+      // Check before our own headless Chrome starts
+      const requestedParallelism = args.parallelism || defaultParallelism()
+
       // 1) Prepara la fábrica de renderers y un renderer para obtener info
       const mkRenderer = createRendererFactory(args.url, {
         scale: args.scale,
@@ -363,12 +431,14 @@ tkt
       const info = await infoRenderer.getInfo()
       console.log('Movie info:', info)
 
+      let progress = null
       const outputs = []
       if (args.video) {
         outputs.push(
           ffmpegOutput(info.fps, args.video, {
             alpha: args.alpha,
             vulkan: args.vulkan,
+            onProgress: (stats) => progress && progress.encodeProgress(stats),
           }),
         )
       }
@@ -402,15 +472,23 @@ tkt
         return
       }
 
-      // 2) Crea N workers fijos (uno por paralelo) y divide el rango en segmentos contiguos
-      const parallelism = Math.min(args.parallelism || require('os').cpus().length, totalFrames)
+      // 2) Crea N workers y una cola de chunks pequeños: cada worker toma el
+      //    siguiente chunk libre, así uno lento o que no arranca no bloquea a nadie
+      const parallelism = Math.min(requestedParallelism, totalFrames)
       const workers = new Array(parallelism)
       workers[0] = infoRenderer // Reaprovechamos el que ya abrió el browser
       for (let w = 1; w < parallelism; w++) {
         workers[w] = mkRenderer({ name: `Worker ${w + 1}` })
       }
 
-      const chunkSize = Math.ceil(totalFrames / parallelism)
+      const chunkSize = Math.max(
+        1,
+        Math.min(Math.ceil(totalFrames / parallelism), Math.round(fps * CHUNK_SECONDS)),
+      )
+      const chunks = []
+      for (let from = start; from < end; from += chunkSize) {
+        chunks.push({ from, to: Math.min(end, from + chunkSize) })
+      }
 
       // 3) Esquema de escritura en orden (coordinador)
       const pending = new Map()         // frameNumber -> Buffer
@@ -424,29 +502,69 @@ tkt
             const buf = pending.get(nextToWrite)
             pending.delete(nextToWrite)
             for (const o of outputs) await o.writePNGFrame(buf, nextToWrite)
+            progress.frameWritten()
             nextToWrite++
           }
         })
         return writeQueue
       }
 
+      progress = createProgress({ totalFrames, workers: parallelism }).start()
       try {
-        // 4) Lanza un job por worker: cada uno recorre su segmento en orden ascendente
-        const jobs = workers.map(async (renderer, idx) => {
-          const from = start + idx * chunkSize
-          const to = Math.min(end, from + chunkSize)
-          if (from >= to) return
-
-          console.log(`Worker ${idx + 1} -> frames [${from}, ${to}]`)
-          for (let i = from; i < to; i++) {
-            // Render en secuencia para este worker
-            const buffer = await renderer.render(i)
-            await deliver(i, buffer)
+        // 4) Lanza un job por worker: toma chunks de la cola hasta vaciarla.
+        //    Si el worker falla, devuelve lo que le faltaba a la cola y se retira.
+        let busy = 0
+        let lastError = null
+        const waiters = []
+        const notify = () => waiters.splice(0).forEach((resolve) => resolve())
+        // Mientras otro worker siga ocupado puede devolver frames a la cola
+        async function takeChunk() {
+          for (;;) {
+            if (chunks.length) {
+              busy++
+              return chunks.shift()
+            }
+            if (busy === 0) return null
+            await new Promise((resolve) => waiters.push(resolve))
           }
+        }
+        const jobs = workers.map(async (renderer, idx) => {
+          for (;;) {
+            const chunk = await takeChunk()
+            if (!chunk) break
+            progress.chunkStarted(idx, chunk.from, chunk.to)
+            let i = chunk.from
+            try {
+              for (; i < chunk.to; i++) {
+                const buffer = await renderer.render(i)
+                const timing = renderer.getLastTiming()
+                progress.frameRendered(idx, timing.reduce((a, b) => a + b, 0))
+                await deliver(i, buffer)
+              }
+              busy--
+              notify()
+            } catch (err) {
+              chunks.push({ from: i, to: chunk.to })
+              chunks.sort((a, b) => a.from - b.from)
+              busy--
+              notify()
+              lastError = err
+              progress.workerFailed(idx)
+              console.log(
+                `Worker ${idx + 1} failed, its frames go back to the queue: ${err.message}`,
+              )
+              renderer.end()
+              return
+            }
+          }
+          progress.workerDone(idx)
         })
 
-        // 5) Espera a que terminen todos los segmentos y se vacíe el pipe a ffmpeg
+        // 5) Espera a que terminen todos los workers y se vacíe el pipe a ffmpeg
         await Promise.all(jobs)
+        if (chunks.length) {
+          throw lastError || new Error('All workers failed')
+        }
         await writeQueue
 
         // 6) Cierra salidas
@@ -457,6 +575,7 @@ tkt
         }
         throw err
       } finally {
+        progress.stop()
         await Promise.all(workers.map((w) => w.end()))
       }
       const endTime = Date.now()
