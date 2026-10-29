@@ -50,10 +50,11 @@ function createRendererFactory(
 ) {
   const DATA_URL_PREFIX = 'data:image/png;base64,'
   return function createRenderer({ name = 'Worker' } = {}) {
+    let launched = null
     const promise = (async () => {
-      const browser = await puppeteer.launch({
+      const browser = (launched = await puppeteer.launch({
         args: launchArgs,
-      })
+      }))
       const page = await browser.newPage()
       page.on('console', (msg) => console.log('PAGE LOG:', msg.text()))
       page.on('pageerror', (msg) => console.log('PAGE ERROR:', msg))
@@ -95,6 +96,12 @@ function createRendererFactory(
       )
       return { browser, page, info }
     })()
+    let ready = false
+    promise.then(
+      () => (ready = true),
+      // Startup failed after launch: don't leak the Chrome process
+      () => launched && launched.process() && launched.process().kill(),
+    )
     let rendering = false
     let lastTiming = []
     return {
@@ -133,6 +140,11 @@ function createRendererFactory(
         return lastTiming
       },
       async end() {
+        if (!ready) {
+          // Still starting (or hung): close it whenever it comes up, don't wait
+          promise.then(({ browser }) => browser.close(), () => {})
+          return
+        }
         try {
           const { browser } = await promise
           await browser.close()
@@ -517,6 +529,8 @@ tkt
         let lastError = null
         const waiters = []
         const notify = () => waiters.splice(0).forEach((resolve) => resolve())
+        let markIdle
+        const idle = new Promise((resolve) => (markIdle = resolve))
         // Mientras otro worker siga ocupado puede devolver frames a la cola
         async function takeChunk() {
           for (;;) {
@@ -524,11 +538,30 @@ tkt
               busy++
               return chunks.shift()
             }
-            if (busy === 0) return null
+            if (busy === 0) {
+              markIdle()
+              return null
+            }
             await new Promise((resolve) => waiters.push(resolve))
           }
         }
         const jobs = workers.map(async (renderer, idx) => {
+          // No tomar chunks hasta que el browser esté listo: uno que tarda en
+          // arrancar retendría frames y frenaría la escritura en orden
+          try {
+            const started = await Promise.race([
+              renderer.getInfo().then(() => true),
+              idle.then(() => false),
+            ])
+            if (!started) {
+              progress.workerFailed(idx)
+              return
+            }
+          } catch (err) {
+            progress.workerFailed(idx)
+            console.log(`Worker ${idx + 1} failed to start: ${err.message}`)
+            return
+          }
           for (;;) {
             const chunk = await takeChunk()
             if (!chunk) break
@@ -583,6 +616,9 @@ tkt
       const mins = Math.floor(diff / 60)
       const secs = (diff % 60).toString().padStart(2, '0')
       console.log(`Render time: ${mins}:${secs}`)
+      // A browser that is still starting would keep Node alive; puppeteer
+      // kills its child processes on exit
+      process.exit(0)
     },
   )
   .command('server', 'Starts a rendering server', {}, async () => {
