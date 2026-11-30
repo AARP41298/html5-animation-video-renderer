@@ -62,7 +62,8 @@ function isFileLocked(file) {
 function resolveVideoPath(args, title, startedAt) {
   if (args.video === false || args.video === '') return null
   const ext = args.alpha ? '.mov' : '.mp4'
-  const name = `${timestamp(startedAt)} ${fileTitle(title)}`
+  const label = args.benchmark_label ? ` ${args.benchmark_label}` : ''
+  const name = `${timestamp(startedAt)} ${fileTitle(title)}${label}`
   if (args.video_folder) {
     require('mkdirp').sync(args.video_folder)
     return path.join(args.video_folder, name + ext)
@@ -395,6 +396,87 @@ function pngFileOutput(dirname) {
   }
 }
 
+function formatDuration(ms) {
+  const diff = Math.floor(ms / 1000)
+  return `${Math.floor(diff / 60)}:${(diff % 60).toString().padStart(2, '0')}`
+}
+
+// --benchmark: renders the same range once per parallelism (1..N) and
+// encoder (CPU, Vulkan), each in its own process so runs don't share state
+async function runBenchmark(args) {
+  const maxParallelism = args.parallelism || defaultParallelism()
+  const encoders = [false]
+  if (args.alpha) {
+    encoders.push(true)
+  } else {
+    console.log('Note: --vulkan only applies with --alpha; benchmarking CPU only')
+  }
+  const baseFolder =
+    args.video_folder || (args.video ? path.dirname(args.video) : process.cwd())
+  const folder = path.join(baseFolder, `${timestamp(new Date())} benchmark`)
+  require('mkdirp').sync(folder)
+  console.log('Benchmark folder:', folder)
+
+  const forwarded = ['--url', args.url, '--scale', String(args.scale)]
+  for (const key of ['start', 'end', 'frame_start', 'frame_end']) {
+    if (args[key] != null) forwarded.push(`--${key}`, String(args[key]))
+  }
+  if (args.alpha) forwarded.push('--alpha')
+
+  const results = []
+  for (const vulkan of encoders) {
+    for (let parallelism = 1; parallelism <= maxParallelism; parallelism++) {
+      const label = `p${parallelism} ${vulkan ? 'vulkan' : 'cpu'}`
+      console.log(`\n=== Benchmark: ${label} ===`)
+      const before = new Set(fs.readdirSync(folder))
+      const runStart = Date.now()
+      const child = spawn(
+        process.execPath,
+        [
+          __filename,
+          ...forwarded,
+          ...['--parallelism', String(parallelism)],
+          ...['--video_folder', folder],
+          ...['--benchmark_label', label],
+          ...(vulkan ? ['--vulkan'] : []),
+        ],
+        { stdio: 'inherit' },
+      )
+      const [code] = await once(child, 'close')
+      const ms = Date.now() - runStart
+      const file = fs.readdirSync(folder).find((f) => !before.has(f))
+      const size = file ? fs.statSync(path.join(folder, file)).size : 0
+      results.push({ parallelism, vulkan, ms, ok: code === 0, file, size })
+    }
+  }
+
+  const baseline = results.find((r) => r.ok)
+  const rows = results.map((r) => ({
+    parallelism: r.parallelism,
+    encoder: r.vulkan ? 'vulkan' : 'cpu',
+    time: r.ok ? formatDuration(r.ms) : 'FAILED',
+    seconds: +(r.ms / 1000).toFixed(1),
+    speedup: r.ok && baseline ? +(baseline.ms / r.ms).toFixed(2) : null,
+    sizeMB: +(r.size / 1048576).toFixed(1),
+  }))
+  console.log('\nBenchmark results (wall time, including browser startup):')
+  console.table(rows)
+  const best = results.filter((r) => r.ok).sort((a, b) => a.ms - b.ms)[0]
+  if (best) {
+    console.log(
+      `Fastest: --parallelism ${best.parallelism}${best.vulkan ? ' --vulkan' : ''} (${formatDuration(best.ms)})`,
+    )
+  }
+  const csv = [
+    'parallelism,encoder,seconds,speedup,size_bytes,ok,file',
+    ...results.map((r, i) =>
+      [r.parallelism, rows[i].encoder, rows[i].seconds, rows[i].speedup ?? '', r.size, r.ok, `"${r.file || ''}"`].join(','),
+    ),
+  ].join('\n')
+  fs.writeFileSync(path.join(folder, 'benchmark.csv'), csv + '\n')
+  console.log('Saved:', path.join(folder, 'benchmark.csv'))
+}
+
 tkt
   .cli()
   .command(
@@ -464,8 +546,19 @@ tkt
         type: 'number',
         default: 1,
       },
+      benchmark: {
+        description:
+          'Render one video per parallelism (1 to --parallelism or the default) and per encoder (CPU, plus Vulkan with --alpha) into a "<stamp> benchmark" folder, then print a timing table and save benchmark.csv',
+        type: 'boolean',
+      },
+      benchmark_label: {
+        description: 'Internal: appended to the video name by --benchmark',
+        type: 'string',
+        hidden: true,
+      },
     },
     async function main(args) {
+      if (args.benchmark) return runBenchmark(args)
       const startTime = Date.now()
       if (args.vulkan && !args.alpha) {
         console.log(
@@ -515,7 +608,7 @@ tkt
             ? Math.round(args.end * fps)
             : info.numberOfFrames
       console.log(
-        'Render range: frames [%d, %d) @ %d fps',
+        'Render range: frames [%d, %d] @ %d fps',
         start,
         end,
         fps,

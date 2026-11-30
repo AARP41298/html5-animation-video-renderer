@@ -90,6 +90,7 @@ Run `node render --help` for the full list.
 | `--start` / `--end` | whole video | Range to render, **in seconds**. `--end` is not included. |
 | `--frame_start` / `--frame_end` | | Same, in frame numbers. Takes priority over `--start`/`--end`. |
 | `--scale` | `1` | Device scale factor, to upscale or downscale the viewport. |
+| `--benchmark` | off | Render the video once per parallelism from 1 to `--parallelism` (and per encoder with `--alpha`), then print a timing table. See [Benchmarking](#benchmarking). |
 
 ### Output file names
 
@@ -119,7 +120,7 @@ On a 16-thread machine, rendering 720p frames (no encoding) measured:
 
 Past roughly half the threads, workers just split the same CPU, and ffmpeg needs its share too.
 More workers also take longer to start and are more likely to hang at startup.
-That's why the default is half the threads. Try a couple of values on your machine.
+That's why the default is half the threads. Try a couple of values on your machine, or let `--benchmark` try them all.
 
 If you use Chrome while a render runs, expect it to feel slow: the workers compete with it for the same CPU and GPU.
 
@@ -127,7 +128,29 @@ If you use Chrome while a render runs, expect it to feel slow: the workers compe
 
 `prores_ks` (CPU) and `prores_ks_vulkan` (`--vulkan`, GPU) produce the same format.
 Encoding on its own, the CPU encoder was faster in testing (~121 vs ~72 fps at 720p).
-During a real render it competes with Chrome for CPU, so compare full renders on your machine.
+During a real render it competes with Chrome for CPU, so compare full renders on your machine (`--benchmark --alpha` does this for you).
+
+### Benchmarking
+
+`--benchmark` renders the same video several times so you can pick the fastest settings for your machine:
+
+- once for each `--parallelism` from 1 up to `--parallelism` (or the default, half the CPU threads);
+- without `--alpha`, with the CPU encoder only;
+- with `--alpha`, once with the CPU encoder (`prores_ks`) and once with the GPU encoder (`prores_ks_vulkan`) for every parallelism. `--vulkan` isn't needed.
+
+Every run goes into a new `<YYYYMMDDHHmmss> benchmark` folder inside `--video_folder`
+(or the folder of `--video`, or the current folder), and each video's name ends in its settings, like `20261029105758 Supernova p4 cpu.mov`.
+`--url`, `--scale`, `--alpha` and the range options (`--start`, `--end`, `--frame_start`, `--frame_end`) are passed on to every run.
+
+When all runs finish it prints a table with each run's wall time (including browser startup), speedup over the first run and file size,
+names the fastest combination, and saves the same data to `benchmark.csv` in that folder.
+
+A full benchmark renders the video many times, so use a short range:
+
+```sh
+# Try parallelism 1–8 on the first 20 seconds, CPU vs GPU ProRes
+node render --url=<URL> --video_folder=exports --benchmark --parallelism=8 --alpha --end=20
+```
 
 ## Making your page renderable
 
@@ -165,6 +188,9 @@ node render --url=<URL> --no-video --png=frames --frame_start=1440 --frame_end=1
 
 # Render at 2x the page size
 node render --url=<URL> --video_folder=exports --scale=2
+
+# Find the fastest --parallelism on the first 10 seconds
+node render --url=<URL> --video_folder=exports --benchmark --end=10
 ```
 
 ## Rendering server
