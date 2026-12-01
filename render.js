@@ -128,7 +128,16 @@ function createRendererFactory(
         dimensions.width,
         dimensions.height,
       )
-      return { browser, page, info }
+      // Capture through CDP directly: page.screenshot() sets and clears the
+      // transparent background on every call and uses slow PNG compression.
+      // Setting it once and asking for fast compression cuts capture time ~2.4x
+      const cdp = await page.createCDPSession()
+      if (alpha) {
+        await cdp.send('Emulation.setDefaultBackgroundColorOverride', {
+          color: { r: 0, g: 0, b: 0, a: 0 },
+        })
+      }
+      return { browser, page, cdp, info }
     })()
     let ready = false
     promise.then(
@@ -149,7 +158,7 @@ function createRendererFactory(
         rendering = true
         try {
           const marks = [Date.now()]
-          const { page, info } = await promise
+          const { page, cdp, info } = await promise
           marks.push(Date.now())
           const result = await page.evaluate(frame => seekToFrame(frame), i)
           marks.push(Date.now())
@@ -157,10 +166,15 @@ function createRendererFactory(
             typeof result === 'string' && result.startsWith(DATA_URL_PREFIX)
               ? Buffer.from(result.substr(DATA_URL_PREFIX.length), 'base64')
               : Buffer.from(
-                  await page.screenshot({
-                    clip: { x: 0, y: 0, width: info.width, height: info.height },
-                    omitBackground: alpha,
-                  }),
+                  (
+                    await cdp.send('Page.captureScreenshot', {
+                      format: 'png',
+                      optimizeForSpeed: true,
+                      captureBeyondViewport: false,
+                      clip: { x: 0, y: 0, width: info.width, height: info.height, scale: 1 },
+                    })
+                  ).data,
+                  'base64',
                 )
           marks.push(Date.now())
           lastTiming = marks.slice(1).map((v, i) => v - marks[i])
@@ -256,13 +270,18 @@ function createParallelRender(max, rendererFactory) {
   }
 }
 
-function ffmpegOutput(fps, outPath, { alpha, vulkan, onProgress }) {
-  const useVulkan = Boolean(alpha && vulkan)
-  const encoder = useVulkan
-    ? 'prores_ks_vulkan (GPU)'
-    : alpha
-      ? 'prores_ks (CPU)'
-      : 'libx264 (CPU)'
+function ffmpegOutput(fps, outPath, { alpha, vulkan, codec, onProgress }) {
+  // PNG-in-MOV stores the captured PNGs as they are: no decode or encode, so
+  // ffmpeg stops competing with Chrome for CPU
+  const usePng = Boolean(alpha && codec === 'png')
+  const useVulkan = Boolean(alpha && vulkan && !usePng)
+  const encoder = usePng
+    ? 'png (stream copy, no re-encode)'
+    : useVulkan
+      ? 'prores_ks_vulkan (GPU)'
+      : alpha
+        ? 'prores_ks (CPU)'
+        : 'libx264 (CPU)'
   console.log('ffmpeg encoder:', encoder)
 
   const ffmpeg = spawn('ffmpeg', [
@@ -274,7 +293,9 @@ function ffmpegOutput(fps, outPath, { alpha, vulkan, onProgress }) {
     ...['-f', 'image2pipe'],
     ...['-framerate', `${fps}`],
     ...['-i', '-'],
-    ...(alpha
+    ...(usePng
+      ? ['-c:v', 'copy']
+      : alpha
       ? useVulkan
         ? [
             ...['-vf', 'format=yuva444p10le,hwupload'],
@@ -405,11 +426,12 @@ function formatDuration(ms) {
 // encoder (CPU, Vulkan), each in its own process so runs don't share state
 async function runBenchmark(args) {
   const maxParallelism = args.parallelism || defaultParallelism()
-  const encoders = [false]
+  // cpu: ProRes/x264 on CPU, vulkan: ProRes on GPU, png: PNG-in-MOV copy
+  const encoders = ['cpu']
   if (args.alpha) {
-    encoders.push(true)
+    encoders.push('vulkan', 'png')
   } else {
-    console.log('Note: --vulkan only applies with --alpha; benchmarking CPU only')
+    console.log('Note: --vulkan and --codec png only apply with --alpha; benchmarking CPU only')
   }
   const baseFolder =
     args.video_folder || (args.video ? path.dirname(args.video) : process.cwd())
@@ -424,9 +446,9 @@ async function runBenchmark(args) {
   if (args.alpha) forwarded.push('--alpha')
 
   const results = []
-  for (const vulkan of encoders) {
+  for (const encoder of encoders) {
     for (let parallelism = 1; parallelism <= maxParallelism; parallelism++) {
-      const label = `p${parallelism} ${vulkan ? 'vulkan' : 'cpu'}`
+      const label = `p${parallelism} ${encoder}`
       console.log(`\n=== Benchmark: ${label} ===`)
       const before = new Set(fs.readdirSync(folder))
       const runStart = Date.now()
@@ -438,7 +460,8 @@ async function runBenchmark(args) {
           ...['--parallelism', String(parallelism)],
           ...['--video_folder', folder],
           ...['--benchmark_label', label],
-          ...(vulkan ? ['--vulkan'] : []),
+          ...(encoder === 'vulkan' ? ['--vulkan'] : []),
+          ...(encoder === 'png' ? ['--codec', 'png'] : []),
         ],
         { stdio: 'inherit' },
       )
@@ -446,14 +469,14 @@ async function runBenchmark(args) {
       const ms = Date.now() - runStart
       const file = fs.readdirSync(folder).find((f) => !before.has(f))
       const size = file ? fs.statSync(path.join(folder, file)).size : 0
-      results.push({ parallelism, vulkan, ms, ok: code === 0, file, size })
+      results.push({ parallelism, encoder, ms, ok: code === 0, file, size })
     }
   }
 
   const baseline = results.find((r) => r.ok)
   const rows = results.map((r) => ({
     parallelism: r.parallelism,
-    encoder: r.vulkan ? 'vulkan' : 'cpu',
+    encoder: r.encoder,
     time: r.ok ? formatDuration(r.ms) : 'FAILED',
     seconds: +(r.ms / 1000).toFixed(1),
     speedup: r.ok && baseline ? +(baseline.ms / r.ms).toFixed(2) : null,
@@ -464,7 +487,7 @@ async function runBenchmark(args) {
   const best = results.filter((r) => r.ok).sort((a, b) => a.ms - b.ms)[0]
   if (best) {
     console.log(
-      `Fastest: --parallelism ${best.parallelism}${best.vulkan ? ' --vulkan' : ''} (${formatDuration(best.ms)})`,
+      `Fastest: --parallelism ${best.parallelism}${{ cpu: '', vulkan: ' --vulkan', png: ' --codec png' }[best.encoder]} (${formatDuration(best.ms)})`,
     )
   }
   const csv = [
@@ -541,6 +564,12 @@ tkt
           'Encode ProRes 4444 with prores_ks_vulkan (GPU). Requires --alpha and FFmpeg 8.1+',
         type: 'boolean',
       },
+      codec: {
+        description:
+          'Video codec with --alpha: prores (ProRes 4444, smooth to edit) or png (stores the captured frames as they are: about 2x faster to render and half the size, but heavier to play back while editing)',
+        choices: ['prores', 'png'],
+        default: 'prores',
+      },
       scale: {
         description: 'Device scale factor',
         type: 'number',
@@ -548,7 +577,7 @@ tkt
       },
       benchmark: {
         description:
-          'Render one video per parallelism (1 to --parallelism or the default) and per encoder (CPU, plus Vulkan with --alpha) into a "<stamp> benchmark" folder, then print a timing table and save benchmark.csv',
+          'Render one video per parallelism (1 to --parallelism or the default) and per encoder (CPU, plus Vulkan and PNG with --alpha) into a "<stamp> benchmark" folder, then print a timing table and save benchmark.csv',
         type: 'boolean',
       },
       benchmark_label: {
@@ -564,6 +593,9 @@ tkt
         console.log(
           'Note: --vulkan only applies to ProRes with --alpha; ignoring for this run',
         )
+      }
+      if (args.codec === 'png' && !args.alpha) {
+        console.log('Note: --codec png only applies with --alpha; encoding H.264')
       }
       const requestedParallelism = args.parallelism || defaultParallelism()
 
@@ -586,6 +618,7 @@ tkt
           ffmpegOutput(info.fps, videoPath, {
             alpha: args.alpha,
             vulkan: args.vulkan,
+            codec: args.codec,
             onProgress: (stats) => progress && progress.encodeProgress(stats),
           }),
         )

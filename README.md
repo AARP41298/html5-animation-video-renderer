@@ -29,6 +29,7 @@ The page has to be able to show a frozen frame on request, so it does **not** su
 
 - **MP4 output** (H.264) with any frame rate and size.
 - **Alpha channel output** as ProRes 4444 `.mov` with `--alpha`, ready to composite in Premiere, DaVinci Resolve, etc.
+- **PNG-in-MOV** with `--alpha --codec png`: stores the captured frames as they are, about 2x faster than ProRes and half the size.
 - **GPU encoding** of ProRes with `--vulkan` (FFmpeg 8.1+).
 - **PNG frame output** with `--png`.
 - **Parallel rendering:** the video is split into ~4 second chunks that workers pull from a shared queue.
@@ -51,8 +52,11 @@ pnpm install   # or: npm install
 # MP4 into a folder, named after the page's title
 node render --url="http://localhost:9000/#/" --video_folder=exports
 
-# Transparent ProRes 4444, encoded on the GPU
-node render --url="http://localhost:9000/#/" --video_folder=exports --alpha --vulkan
+# Transparent ProRes 4444
+node render --url="http://localhost:9000/#/" --video_folder=exports --alpha
+
+# Transparent, fastest: the captured PNGs go into the .mov without re-encoding
+node render --url="http://localhost:9000/#/" --video_folder=exports --alpha --codec png
 ```
 
 While it runs you get a live view like this:
@@ -85,6 +89,7 @@ Run `node render --help` for the full list.
 | `--no-video` | | Don't make a video (use with `--png`). |
 | `--png` | | Also write every frame to `<DIR>/frameNNNNNN.png`. |
 | `--alpha` | off | Transparent background. Video is ProRes 4444 in a `.mov`. |
+| `--codec` | `prores` | With `--alpha`: `prores` (ProRes 4444) or `png` (PNG in a `.mov`, no re-encoding). See [Picking an encoder](#picking-an-encoder-for---alpha). |
 | `--vulkan` | off | Encode ProRes on the GPU with `prores_ks_vulkan`. Only with `--alpha`. |
 | `--parallelism` | half the CPU threads | Number of headless Chrome workers. |
 | `--start` / `--end` | whole video | Range to render, **in seconds**. `--end` is not included. |
@@ -124,11 +129,31 @@ That's why the default is half the threads. Try a couple of values on your machi
 
 If you use Chrome while a render runs, expect it to feel slow: the workers compete with it for the same CPU and GPU.
 
+Render a production build of your page rather than its dev server when you can.
+Dev builds of Vue, React and similar do extra work on every update; for a Vue karaoke page, seeking a frame took ~13 ms on a build vs ~22 ms on the dev server, and the whole render was ~20% faster.
+
 ### Picking an encoder for `--alpha`
 
-`prores_ks` (CPU) and `prores_ks_vulkan` (`--vulkan`, GPU) produce the same format.
-Encoding on its own, the CPU encoder was faster in testing (~121 vs ~72 fps at 720p).
-During a real render it competes with Chrome for CPU, so compare full renders on your machine (`--benchmark --alpha` does this for you).
+Chrome already hands over each frame as a PNG.
+`--codec png` stores those PNGs in the `.mov` as they are (`-c:v copy`), so ffmpeg does almost no work and Chrome keeps all the CPU.
+ProRes has to decode every PNG and encode it again, and during a real render that competes with Chrome.
+
+40 seconds of a 1080p 50 fps karaoke page, 8 workers, on a 16-thread machine:
+
+| Encoder | Render time | Size |
+|---|---|---|
+| `--codec png` | 0:34 (faster than real time) | 276 MB |
+| `prores_ks` (default) | 1:06 | 466 MB |
+| `prores_ks_vulkan` (`--vulkan`) | 1:22 | 464 MB |
+
+PNG-in-MOV keeps full transparency and is lossless, but it takes more CPU to play back while editing than ProRes.
+If your editor stutters, or doesn't import PNG `.mov` files, convert it to ProRes after rendering:
+
+```sh
+ffmpeg -i in.mov -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le out.mov
+```
+
+`prores_ks` (CPU) and `prores_ks_vulkan` (`--vulkan`, GPU) produce the same format; compare them on your machine with `--benchmark --alpha`.
 
 ### Benchmarking
 
@@ -136,7 +161,7 @@ During a real render it competes with Chrome for CPU, so compare full renders on
 
 - once for each `--parallelism` from 1 up to `--parallelism` (or the default, half the CPU threads);
 - without `--alpha`, with the CPU encoder only;
-- with `--alpha`, once with the CPU encoder (`prores_ks`) and once with the GPU encoder (`prores_ks_vulkan`) for every parallelism. `--vulkan` isn't needed.
+- with `--alpha`, once each with the CPU encoder (`prores_ks`), the GPU encoder (`prores_ks_vulkan`) and PNG-in-MOV (`--codec png`) for every parallelism. `--vulkan` and `--codec` aren't needed.
 
 Every run goes into a new `<YYYYMMDDHHmmss> benchmark` folder inside `--video_folder`
 (or the folder of `--video`, or the current folder), and each video's name ends in its settings, like `20261029105758 Supernova p4 cpu.mov`.
