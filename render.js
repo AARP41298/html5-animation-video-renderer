@@ -273,14 +273,17 @@ function createParallelRender(max, rendererFactory) {
 function ffmpegOutput(fps, outPath, { alpha, vulkan, codec, onProgress }) {
   // PNG-in-MOV stores the captured PNGs as they are: no decode or encode, so
   // ffmpeg stops competing with Chrome for CPU
+  // (Premiere reads its alpha as premultiplied and can't be told otherwise)
   const usePng = Boolean(alpha && codec === 'png')
   const useVulkan = Boolean(alpha && vulkan && !usePng)
+  // prores_aw makes the same ProRes 4444 as prores_ks ~4x faster
+  const proresEncoder = codec === 'prores_ks' ? 'prores_ks' : 'prores_aw'
   const encoder = usePng
     ? 'png (stream copy, no re-encode)'
     : useVulkan
       ? 'prores_ks_vulkan (GPU)'
       : alpha
-        ? 'prores_ks (CPU)'
+        ? `${proresEncoder} (CPU)`
         : 'libx264 (CPU)'
   console.log('ffmpeg encoder:', encoder)
 
@@ -308,9 +311,10 @@ function ffmpegOutput(fps, outPath, { alpha, vulkan, codec, onProgress }) {
 
             // https://unix.stackexchange.com/a/111897
             // premiere friendly
-            ...['-c:v', 'prores_ks'],
+            ...['-c:v', proresEncoder],
             ...['-pix_fmt', 'yuva444p10le'],
-            ...['-profile:v', '4444'],
+            // prores_aw takes the profile as a number (4 = 4444)
+            ...['-profile:v', proresEncoder === 'prores_aw' ? '4' : '4444'],
             // https://www.ffmpeg.org/ffmpeg-codecs.html#Speed-considerations
             // ...['-qscale', '4']
           ]
@@ -426,10 +430,17 @@ function formatDuration(ms) {
 // encoder (CPU, Vulkan), each in its own process so runs don't share state
 async function runBenchmark(args) {
   const maxParallelism = args.parallelism || defaultParallelism()
-  // cpu: ProRes/x264 on CPU, vulkan: ProRes on GPU, png: PNG-in-MOV copy
+  // Without --alpha: x264. With it: each ProRes encoder and PNG-in-MOV
+  const ENCODER_FLAGS = {
+    cpu: [],
+    prores: [],
+    prores_ks: ['--codec', 'prores_ks'],
+    vulkan: ['--vulkan'],
+    png: ['--codec', 'png'],
+  }
   const encoders = ['cpu']
   if (args.alpha) {
-    encoders.push('vulkan', 'png')
+    encoders.splice(0, 1, 'prores', 'prores_ks', 'vulkan', 'png')
   } else {
     console.log('Note: --vulkan and --codec png only apply with --alpha; benchmarking CPU only')
   }
@@ -460,8 +471,7 @@ async function runBenchmark(args) {
           ...['--parallelism', String(parallelism)],
           ...['--video_folder', folder],
           ...['--benchmark_label', label],
-          ...(encoder === 'vulkan' ? ['--vulkan'] : []),
-          ...(encoder === 'png' ? ['--codec', 'png'] : []),
+          ...ENCODER_FLAGS[encoder],
         ],
         { stdio: 'inherit' },
       )
@@ -487,7 +497,7 @@ async function runBenchmark(args) {
   const best = results.filter((r) => r.ok).sort((a, b) => a.ms - b.ms)[0]
   if (best) {
     console.log(
-      `Fastest: --parallelism ${best.parallelism}${{ cpu: '', vulkan: ' --vulkan', png: ' --codec png' }[best.encoder]} (${formatDuration(best.ms)})`,
+      `Fastest: --parallelism ${best.parallelism}${ENCODER_FLAGS[best.encoder].map((f) => ' ' + f).join('')} (${formatDuration(best.ms)})`,
     )
   }
   const csv = [
@@ -566,8 +576,8 @@ tkt
       },
       codec: {
         description:
-          'Video codec with --alpha: prores (ProRes 4444, smooth to edit) or png (stores the captured frames as they are: about 2x faster to render and half the size, but heavier to play back while editing)',
-        choices: ['prores', 'png'],
+          'Video codec with --alpha: prores (ProRes 4444 with prores_aw, fast), prores_ks (same format, the older and ~4x slower encoder) or png (stores the captured frames as they are: fastest, but Premiere shows its transparency wrong)',
+        choices: ['prores', 'prores_ks', 'png'],
         default: 'prores',
       },
       scale: {
@@ -577,7 +587,7 @@ tkt
       },
       benchmark: {
         description:
-          'Render one video per parallelism (1 to --parallelism or the default) and per encoder (CPU, plus Vulkan and PNG with --alpha) into a "<stamp> benchmark" folder, then print a timing table and save benchmark.csv',
+          'Render one video per parallelism (1 to --parallelism or the default) and per encoder (with --alpha: prores_aw, prores_ks, Vulkan and PNG) into a "<stamp> benchmark" folder, then print a timing table and save benchmark.csv',
         type: 'boolean',
       },
       benchmark_label: {

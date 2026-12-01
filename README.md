@@ -29,7 +29,7 @@ The page has to be able to show a frozen frame on request, so it does **not** su
 
 - **MP4 output** (H.264) with any frame rate and size.
 - **Alpha channel output** as ProRes 4444 `.mov` with `--alpha`, ready to composite in Premiere, DaVinci Resolve, etc.
-- **PNG-in-MOV** with `--alpha --codec png`: stores the captured frames as they are, about 2x faster than ProRes and half the size.
+- **Fast ProRes 4444** with `prores_aw`, or **PNG-in-MOV** with `--codec png` (fastest, but not for Premiere).
 - **GPU encoding** of ProRes with `--vulkan` (FFmpeg 8.1+).
 - **PNG frame output** with `--png`.
 - **Parallel rendering:** the video is split into ~4 second chunks that workers pull from a shared queue.
@@ -55,7 +55,7 @@ node render --url="http://localhost:9000/#/" --video_folder=exports
 # Transparent ProRes 4444
 node render --url="http://localhost:9000/#/" --video_folder=exports --alpha
 
-# Transparent, fastest: the captured PNGs go into the .mov without re-encoding
+# Transparent, fastest, but Premiere shows its transparency wrong
 node render --url="http://localhost:9000/#/" --video_folder=exports --alpha --codec png
 ```
 
@@ -89,7 +89,7 @@ Run `node render --help` for the full list.
 | `--no-video` | | Don't make a video (use with `--png`). |
 | `--png` | | Also write every frame to `<DIR>/frameNNNNNN.png`. |
 | `--alpha` | off | Transparent background. Video is ProRes 4444 in a `.mov`. |
-| `--codec` | `prores` | With `--alpha`: `prores` (ProRes 4444) or `png` (PNG in a `.mov`, no re-encoding). See [Picking an encoder](#picking-an-encoder-for---alpha). |
+| `--codec` | `prores` | With `--alpha`: `prores` (ProRes 4444 with `prores_aw`), `prores_ks` (same format, slower encoder) or `png` (PNG in a `.mov`, no re-encoding, not for Premiere). See [Picking an encoder](#picking-an-encoder-for---alpha). |
 | `--vulkan` | off | Encode ProRes on the GPU with `prores_ks_vulkan`. Only with `--alpha`. |
 | `--parallelism` | half the CPU threads | Number of headless Chrome workers. |
 | `--start` / `--end` | whole video | Range to render, **in seconds**. `--end` is not included. |
@@ -134,26 +134,21 @@ Dev builds of Vue, React and similar do extra work on every update; for a Vue ka
 
 ### Picking an encoder for `--alpha`
 
-Chrome already hands over each frame as a PNG.
-`--codec png` stores those PNGs in the `.mov` as they are (`-c:v copy`), so ffmpeg does almost no work and Chrome keeps all the CPU.
-ProRes has to decode every PNG and encode it again, and during a real render that competes with Chrome.
+Chrome hands over each frame as a PNG, so the encoder decides how much CPU ffmpeg takes away from Chrome.
 
-40 seconds of a 1080p 50 fps karaoke page, 8 workers, on a 16-thread machine:
+40 seconds of a 1080p 50 fps karaoke page on a 16-thread machine:
 
-| Encoder | Render time | Size |
-|---|---|---|
-| `--codec png` | 0:34 (faster than real time) | 276 MB |
-| `prores_ks` (default) | 1:06 | 466 MB |
-| `prores_ks_vulkan` (`--vulkan`) | 1:22 | 464 MB |
+| `--codec` | Encoder | Render time | Size |
+|---|---|---|---|
+| `prores` (default) | `prores_aw` | 0:40 with 6 workers, 0:46 with 8 | 466 MB |
+| `prores_ks` | `prores_ks` | 1:06 with 8 workers | 466 MB |
+| `prores` + `--vulkan` | `prores_ks_vulkan` (GPU) | 1:22 with 8 workers | 464 MB |
+| `png` | none, the PNGs are copied as they are | 0:34 with 8 workers | 276 MB |
 
-PNG-in-MOV keeps full transparency and is lossless, but it takes more CPU to play back while editing than ProRes.
-If your editor stutters, or doesn't import PNG `.mov` files, convert it to ProRes after rendering:
-
-```sh
-ffmpeg -i in.mov -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le out.mov
-```
-
-`prores_ks` (CPU) and `prores_ks_vulkan` (`--vulkan`, GPU) produce the same format; compare them on your machine with `--benchmark --alpha`.
+- **`prores`** (default) uses `prores_aw`. It makes the same ProRes 4444 as `prores_ks`, with the same transparency and practically the same quality, about 4x faster.
+- **`png`** stores Chrome's PNGs in the `.mov` without re-encoding: the fastest and lossless.
+  **Premiere Pro shows its transparency wrong** (soft glows and shadows turn solid white), because it reads the alpha as premultiplied and greys out the option to change it.
+  VLC and ffmpeg read it correctly. Use it only if your editor handles it.
 
 ### Benchmarking
 
@@ -161,10 +156,10 @@ ffmpeg -i in.mov -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le out.mov
 
 - once for each `--parallelism` from 1 up to `--parallelism` (or the default, half the CPU threads);
 - without `--alpha`, with the CPU encoder only;
-- with `--alpha`, once each with the CPU encoder (`prores_ks`), the GPU encoder (`prores_ks_vulkan`) and PNG-in-MOV (`--codec png`) for every parallelism. `--vulkan` and `--codec` aren't needed.
+- with `--alpha`, once each with `prores_aw`, `prores_ks`, the GPU encoder (`prores_ks_vulkan`) and PNG-in-MOV (`--codec png`) for every parallelism. `--vulkan` and `--codec` aren't needed.
 
 Every run goes into a new `<YYYYMMDDHHmmss> benchmark` folder inside `--video_folder`
-(or the folder of `--video`, or the current folder), and each video's name ends in its settings, like `20261029105758 Supernova p4 cpu.mov`.
+(or the folder of `--video`, or the current folder), and each video's name ends in its settings, like `20261029105758 Supernova p4 prores.mov`.
 `--url`, `--scale`, `--alpha` and the range options (`--start`, `--end`, `--frame_start`, `--frame_end`) are passed on to every run.
 
 When all runs finish it prints a table with each run's wall time (including browser startup), speedup over the first run and file size,
