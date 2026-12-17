@@ -236,6 +236,31 @@ It listens on `PORT` (default `8080`). Set `HTML5_ANIMATION_VIDEO_RENDERER_PARAL
 - **`--vulkan` fails** on older FFmpeg builds. It needs FFmpeg 8.1+ and a Vulkan-capable GPU driver.
   Leave the flag out to use the CPU encoder.
 
+## Obscura instead of Chrome (tested, not usable yet)
+
+[Obscura](https://github.com/h4ckf0r0day/obscura) is a headless browser written in Rust that speaks the DevTools protocol, so Puppeteer can drive it with `puppeteer.connect()`.
+It was tested in December 2026 with v0.2.9 (`obscura-x86_64-windows.zip`) as a replacement for Puppeteer's Chrome, and it can't replace it yet:
+
+- **The pages that matter don't finish loading.** Obscura stops any background JavaScript task that runs too long (`autonomous browser task was terminated` in its log).
+  A lyrics page with ~10,000 elements never returns from `getInfo()`.
+  The limit is fixed in its source (`AUTONOMOUS_TASK_WATCHDOG_MS`); `OBSCURA_SCRIPT_DEADLINE_MS` doesn't change it.
+- **Effects aren't drawn.** `filter` (both `blur()` and SVG `url(#…)` filters) and `mix-blend-mode` are no-ops: [h4ckf0r0day/obscura#1545](https://github.com/h4ckf0r0day/obscura/issues/1545).
+  `text-shadow` and `-webkit-text-stroke` aren't drawn either, and 3D `perspective` comes out flattened.
+- **No WebGL** in the Windows build, so the Pixi.js examples fail to start.
+- **The GSAP example crashes** at frame 60 (`c.removeAttribute is not a function`).
+- **Not faster per frame.** It starts in ~0.1 s instead of ~0.5 s, but on the Vue starfield a frame took ~250 ms against ~160 ms in Chrome, while drawing less.
+
+To test it again once #1545 is closed, download a release, then compare both engines on the CSS features page and on a real page:
+
+```bash
+node tools/obscura/probe.js . path/to/obscura.exe chrome  out/css-chrome  tools/obscura/css-features.html 0 5 0
+node tools/obscura/probe.js . path/to/obscura.exe obscura out/css-obscura tools/obscura/css-features.html 0 5 0
+node tools/obscura/probe.js . path/to/obscura.exe obscura out/page "http://localhost:8000/index.html#/?yaml=..." 1 40 1000,2500
+```
+
+Each run prints its load and per-frame times and saves the listed frames as PNGs, for comparing side by side.
+For a local server, use `/index.html#/...`: `http-server` answers `/#/...` with a redirect neither browser accepts.
+
 ## Examples
 
 | Source | Description |
