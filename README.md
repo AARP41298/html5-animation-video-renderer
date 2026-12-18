@@ -86,6 +86,8 @@ Run `node render --help` for the full list.
 | `--video_folder` | | Folder for the video. The file is named `YYYYMMDDHHmmss <title>` and gets `.mov` with `--alpha`, `.mp4` without. The folder is created if needed. |
 | `--video` | | Video path. Without `--overwrite`, only its folder and extension are used and the file is named `YYYYMMDDHHmmss <title>`. |
 | `--overwrite` | off | With `--video`, write exactly to that path, replacing the file. |
+| `--prefix_name` | | Text added before the generated file name, as is (e.g. `draft_`). Not used with `--overwrite`. |
+| `--sufix_name` | | Text added after the generated file name, before the extension (e.g. `_vertical`). Not used with `--overwrite`. |
 | `--no-video` | | Don't make a video (use with `--png`). |
 | `--png` | | Also write every frame to `<DIR>/frameNNNNNN.png`. |
 | `--alpha` | off | Transparent background. Video is ProRes 4444 in a `.mov`. |
@@ -106,6 +108,8 @@ The timestamp is the moment the render started, so repeated renders never overwr
 | You pass | The video is written to |
 |---|---|
 | `--video_folder=exports` | `exports/20261029105758 Supernova.mov` |
+| `--video_folder=exports --sufix_name=_vertical` | `exports/20261029105758 Supernova_vertical.mov` |
+| `--video_folder=exports --prefix_name=draft_` | `exports/draft_20261029105758 Supernova.mov` |
 | `--video=exports/karaoke.mov` | `exports/20261029105758 Supernova.mov` |
 | `--video=exports/karaoke.mov --overwrite` | `exports/karaoke.mov` |
 | `--video=exports/karaoke.mov --overwrite`, while the file is open in a player or editor | `exports/20261029105758 Supernova.mov` (with a note in the console) |

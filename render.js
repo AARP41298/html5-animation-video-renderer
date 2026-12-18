@@ -45,6 +45,13 @@ function fileTitle(title) {
   return clean || DEFAULT_TITLE
 }
 
+// Text added verbatim before/after the generated name, minus characters
+// Windows forbids in file names
+function nameAffix(value) {
+  if (value == null || value === false) return ''
+  return String(value).replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+}
+
 // True when another process (a player, an editor...) has the file open
 function isFileLocked(file) {
   try {
@@ -63,7 +70,9 @@ function resolveVideoPath(args, title, startedAt) {
   if (args.video === false || args.video === '') return null
   const ext = args.alpha ? '.mov' : '.mp4'
   const label = args.benchmark_label ? ` ${args.benchmark_label}` : ''
-  const name = `${timestamp(startedAt)} ${fileTitle(title)}${label}`
+  const prefix = nameAffix(args.prefix_name)
+  const suffix = nameAffix(args.sufix_name)
+  const name = `${prefix}${timestamp(startedAt)} ${fileTitle(title)}${label}${suffix}`
   if (args.video_folder) {
     require('mkdirp').sync(args.video_folder)
     return path.join(args.video_folder, name + ext)
@@ -455,6 +464,9 @@ async function runBenchmark(args) {
     if (args[key] != null) forwarded.push(`--${key}`, String(args[key]))
   }
   if (args.alpha) forwarded.push('--alpha')
+  for (const key of ['prefix_name', 'sufix_name']) {
+    if (args[key]) forwarded.push(`--${key}`, String(args[key]))
+  }
 
   const results = []
   for (const encoder of encoders) {
@@ -535,6 +547,16 @@ tkt
         description:
           'Write exactly to --video, replacing it. Falls back to the generated name if the file is open in another program',
         type: 'boolean',
+      },
+      prefix_name: {
+        description:
+          'Text added before the generated file name, e.g. "draft_" gives "draft_YYYYMMDDHHmmss <title>"',
+        type: 'string',
+      },
+      sufix_name: {
+        description:
+          'Text added after the generated file name, e.g. "_vertical" gives "YYYYMMDDHHmmss <title>_vertical"',
+        type: 'string',
       },
       parallelism: {
         description:
